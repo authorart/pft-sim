@@ -10,42 +10,97 @@ export const bevLimit = (fvc) => Math.max(0.1, 0.05 * fvc);
 export const fivcLimit = (fvc) => Math.max(0.1, 0.05 * fvc);
 
 /**
- * Judge one Trial.
- * @param m          measurements (measure.js)
- * @param artefacts  technician-observed events from the manoeuvre (cough, …)
- * @param priorMaxFvc largest FVC among earlier Trials of the same phase (EOFE criterion 3)
+ * Judge one Trial per ATS/ERS 2019 Table 7.
+ * @param m            measurements (measure.js)
+ * @param artefacts    technician-observed events from the manoeuvre
+ * @param priorMaxFvc  largest valid prior FVC among earlier Trials of the same phase (EOFE criterion 3)
+ * @param events       optional event timestamps ({ coughAt, glotticAt, stopAt, extraBreathAt })
  */
-export function judgeTrial(m, artefacts, priorMaxFvc = null) {
+export function judgeTrial(m, artefacts = [], priorMaxFvc = null, events = null) {
   const checks = [];
   const add = (id, label, ok, detail, affects) => checks.push({ id, label, ok, detail, affects });
 
   const bevOk = m.BEV <= bevLimit(m.FVC);
-  add('bev', 'Back-extrapolated volume', bevOk,
-    `BEV ${(m.BEV * 1000).toFixed(0)} mL (limit ${(bevLimit(m.FVC) * 1000).toFixed(0)} mL = 5 % FVC or 100 mL)`, 'FEV1, FVC');
+  add(
+    'bev',
+    'Back-extrapolated volume',
+    bevOk,
+    `BEV ${(m.BEV * 1000).toFixed(0)} mL (limit ${(bevLimit(m.FVC) * 1000).toFixed(0)} mL = 5 % FVC or 100 mL)`,
+    'FEV1, FVC',
+  );
 
-  const cough = artefacts.includes('cough');
-  add('cough', 'No cough in first second', !cough, cough ? 'Cough within the first second of expiration' : 'No cough', 'FEV1');
+  const cough = artefacts.includes('cough') && (events?.coughAt == null || events.coughAt <= m.t0 + 1);
+  add(
+    'cough',
+    'No cough in first second',
+    !cough,
+    cough ? 'Cough within the first second of expiration' : 'No cough in first second',
+    'FEV1',
+  );
 
-  const plateau = m.lastSecondVolume < 0.025;
-  const longFet = m.FET >= 15;
-  const nearMax = priorMaxFvc != null && m.FVC >= priorMaxFvc - REPEATABILITY_L;
+  const glottic = artefacts.includes('glotticClosure');
+  const glotticEarly = glottic && (events?.glotticAt == null || events.glotticAt <= m.t0 + 1);
+  const glotticLate = glottic && !glotticEarly;
+  if (glottic) {
+    add(
+      'glotticClosure',
+      glotticEarly ? 'No glottic closure in first second' : 'No glottic closure after 1 s',
+      false,
+      glotticEarly
+        ? `Abrupt glottic closure at ${(events?.glotticAt ?? 0.6).toFixed(2)} s (≤ 1 s) — invalidates FEV₁ and FVC`
+        : `Abrupt glottic closure at ${(events?.glotticAt ?? 1.6).toFixed(2)} s (> 1 s) — invalidates FVC acceptability`,
+      glotticEarly ? 'FEV1, FVC' : 'FVC',
+    );
+  }
+
+  const earlyTerm = artefacts.includes('earlyTermination');
+  const leak = artefacts.includes('leak');
+  const extraBreath = artefacts.includes('extraBreath');
+  const extraEarly = extraBreath && events?.extraBreathAt != null && events.extraBreathAt <= m.t0 + 1;
+  const obstructed = artefacts.includes('obstructedMouthpiece');
+  const submaxEffort = artefacts.includes('submaxEffort');
+
+  const abruptStop = earlyTerm || glottic;
+  const plateau = !abruptStop && m.lastSecondVolume < 0.025;
+  const longFet = !abruptStop && m.FET >= 15;
+  const nearMax = !abruptStop && !extraBreath && !leak && priorMaxFvc != null && m.FVC >= priorMaxFvc - REPEATABILITY_L;
   const eofe = plateau || longFet || nearMax;
   let eofeDetail;
   if (plateau) eofeDetail = `Plateau: ${(m.lastSecondVolume * 1000).toFixed(0)} mL in last 1 s (< 25 mL)`;
   else if (longFet) eofeDetail = `FET ${m.FET.toFixed(1)} s ≥ 15 s`;
-  else if (nearMax) eofeDetail = 'FVC within 150 mL of / above the largest prior FVC';
+  else if (nearMax) eofeDetail = 'FVC within 150 mL of / above the largest valid prior FVC';
+  else if (glottic) eofeDetail = 'Abrupt flow cutoff from glottic closure — EOFE not met';
   else eofeDetail = `No plateau (${(m.lastSecondVolume * 1000).toFixed(0)} mL in last 1 s), FET ${m.FET.toFixed(1)} s`;
   add('eofe', 'End of forced expiration (EOFE)', eofe, eofeDetail, 'FVC');
 
   const fivcOk = m.FIVC - m.FVC <= fivcLimit(m.FVC);
-  add('fivc', 'Maximal inspiration (FIVC − FVC)', fivcOk,
-    `FIVC − FVC = ${((m.FIVC - m.FVC) * 1000).toFixed(0)} mL (limit ${(fivcLimit(m.FVC) * 1000).toFixed(0)} mL)`, 'FEV1, FVC');
+  add(
+    'fivc',
+    'Maximal inspiration (FIVC − FVC)',
+    fivcOk,
+    `FIVC − FVC = ${((m.FIVC - m.FVC) * 1000).toFixed(0)} mL (limit ${(fivcLimit(m.FVC) * 1000).toFixed(0)} mL)`,
+    'FEV1, FVC',
+  );
 
-  const fev1Acceptable = bevOk && !cough && fivcOk;
-  const fvcAcceptable = bevOk && eofe && fivcOk;
-  // Usability (Table 7): BEV and no glottic closure/cough in the first second for FEV1; BEV for FVC.
-  const fev1Usable = bevOk && !cough;
-  const fvcUsable = bevOk;
+  if (leak) {
+    add('leak', 'No leak at mouthpiece', false, 'Mouthpiece / lip leak detected — loop fails to close', 'FEV1, FVC');
+  }
+  if (extraBreath) {
+    add('extraBreath', 'No extra breath during expiration', false, 'Additional inspiration taken mid-expiration — inflates FVC', 'FVC');
+  }
+  if (obstructed) {
+    add('obstructedMouthpiece', 'No obstructed mouthpiece', false, 'Tongue or teeth obstructing mouthpiece — artificially flattened flow', 'FEV1, FVC');
+  }
+  if (submaxEffort) {
+    add('submaxEffort', 'Maximal blast effort', false, `Submaximal effort — blunted, delayed PEF (tPEF ${(m.timeToPef * 1000).toFixed(0)} ms)`, 'FEV1, FVC');
+  }
+
+  // ATS/ERS 2019 Table 7 acceptability & usability:
+  const fev1Acceptable = bevOk && !cough && !glotticEarly && !extraEarly && !leak && !obstructed && !submaxEffort && fivcOk;
+  const fvcAcceptable = bevOk && !glottic && !extraBreath && eofe && !leak && !obstructed && !submaxEffort && fivcOk;
+
+  const fev1Usable = bevOk && !cough && !glotticEarly && !extraEarly;
+  const fvcUsable = bevOk && !glotticEarly && !extraBreath;
 
   return {
     checks,
@@ -100,7 +155,9 @@ export function evaluatePhase(trials) {
   const candidates = included.filter((t) => t.qc.fev1 !== 'unusable' || t.qc.fvc !== 'unusable');
   const pool = candidates.filter((t) => t.qc.fev1 === 'acceptable' && t.qc.fvc === 'acceptable');
   const bestTrial = (pool.length ? pool : candidates).reduce(
-    (best, t) => (!best || t.m.FEV1 + t.m.FVC > best.m.FEV1 + best.m.FVC ? t : best), null);
+    (best, t) => (!best || t.m.FEV1 + t.m.FVC > best.m.FEV1 + best.m.FVC ? t : best),
+    null,
+  );
 
   let best = null;
   if (bestTrial && fev1 != null && fvc != null) {

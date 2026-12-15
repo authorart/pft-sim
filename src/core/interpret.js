@@ -20,6 +20,8 @@ export const REPORT_PARAMS = [
   { key: 'FEV6', label: 'FEV₆', unit: 'L', gli: false, digits: 2 },
   { key: 'FIVC', label: 'FIVC', unit: 'L', gli: false, digits: 2 },
   { key: 'PIF', label: 'PIF', unit: 'L/s', gli: false, digits: 2 },
+  { key: 'FIF50', label: 'FIF₅₀', unit: 'L/s', gli: false, digits: 2 },
+  { key: 'FEF50FIF50', label: 'FEF₅₀/FIF₅₀', unit: '', gli: false, digits: 2 },
   { key: 'FET', label: 'FET', unit: 's', gli: false, digits: 1 },
   { key: 'BEV', label: 'BEV', unit: 'mL', gli: false, digits: 0, scale: 1000 },
 ];
@@ -30,7 +32,7 @@ export function compareAll(values, subject, refSet) {
   for (const p of REPORT_PARAMS) {
     const measured = values?.[p.key];
     if (measured == null) {
-      out[p.key] = { measured: null };
+      out[p.key] = { measured: null, pred: null, lln: null, z: null, pctPred: null };
       continue;
     }
     out[p.key] = p.gli ? { measured, ...compare(p.key, subject, measured, refSet) } : { measured, pred: null, lln: null, z: null, pctPred: null };
@@ -72,14 +74,20 @@ function severityLegacy(pct) {
   return 'very severe';
 }
 
-/** Flow–volume morphology for upper-airway obstruction (from the best Trial). */
+/**
+ * Flow–volume morphology for upper-airway obstruction (from the best Trial).
+ * Guards against low-effort / rounded-peak false positives (which have very long timeToPef).
+ */
 export function detectUao(m) {
   if (!m) return 'none';
-  const expFlat = m.expPlateau > 0.45;
+  const ratio50 = m.FEF50FIF50 ?? (m.FIF50 > 0 ? m.FEF50 / m.FIF50 : 1);
+  // True UAO plateau has a brisk rise to a sharp shoulder (timeToPef < 0.20 s) plus sustained flat plateau.
+  const briskStart = (m.timeToPef ?? 0.05) < 0.22;
+  const expFlat = briskStart && m.expPlateau > 0.45 && (m.empey > 10 || ratio50 < 0.55);
   const inspFlat = m.inspPlateau > 0.6;
   if (expFlat && inspFlat) return 'fixed';
-  if (inspFlat) return 'veo';
-  if (expFlat) return 'vio';
+  if (inspFlat && ratio50 > 1.0) return 'veo';
+  if (expFlat && ratio50 < 0.55) return 'vio';
   return 'none';
 }
 
@@ -140,7 +148,16 @@ export function interpretSession(session, { refSet = 'gli2012', standard = 'ers2
     detail: `${grades}. Grades A–C are suitable for interpretation; D–E/U only with caution; F is not reportable.`,
   });
   if (notInterp) {
-    return { steps, pattern: 'notInterpretable', severity: null, bdr: { tested: false }, uao: 'none', quality: { notInterp, caution }, summary: PATTERN_LABELS.notInterpretable + '. Repeat the test with coaching.' };
+    return {
+      steps,
+      pattern: 'notInterpretable',
+      prism: false,
+      severity: null,
+      bdr: { tested: false },
+      uao: 'none',
+      quality: { notInterp, caution },
+      summary: PATTERN_LABELS.notInterpretable + '. Repeat the test with coaching.',
+    };
   }
 
   const c = compareAll(best, subject, refSet);
@@ -159,13 +176,19 @@ export function interpretSession(session, { refSet = 'gli2012', standard = 'ers2
 
   const fvcLow = c.FVC.belowLLN;
   const fev1Low = c.FEV1.belowLLN;
+  const prism = !obstructed && !fvcLow && fev1Low;
   steps.push({
     id: 'fvc',
     title: 'Step 2 — Is FVC reduced?',
-    finding: fvcLow ? 'Yes — FVC below LLN' : 'No',
-    status: fvcLow ? 'abnormal' : 'normal',
+    finding: fvcLow ? 'Yes — FVC below LLN' : prism ? 'No (FVC normal, but FEV₁ < LLN — PRISm)' : 'No',
+    status: fvcLow || prism ? 'abnormal' : 'normal',
     detail: `FVC ${best.FVC.toFixed(2)} L (${c.FVC.pctPred.toFixed(0)} % pred) vs LLN ${c.FVC.lln.toFixed(2)} L (z = ${c.FVC.z.toFixed(2)}).${
-      fvcLow ? ' A low FVC needs lung volumes (TLC by plethysmography) to confirm restriction.' : ''}`,
+      fvcLow
+        ? ' A low FVC needs lung volumes (TLC by plethysmography) to confirm restriction.'
+        : prism
+          ? ' Preserved ratio with impaired FEV₁ (PRISm / non-specific pattern): recommend lung volumes (TLC).'
+          : ''
+    }`,
   });
 
   let pattern;
@@ -200,12 +223,13 @@ export function interpretSession(session, { refSet = 'gli2012', standard = 'ers2
   });
 
   const uao = detectUao(best);
+  const ratio50 = best.FEF50FIF50 ?? best.FEF50 / best.FIF50;
   steps.push({
     id: 'uao',
     title: 'Step 5 — Flow–volume loop shape',
     finding: UAO_LABELS[uao],
     status: uao === 'none' ? 'normal' : 'abnormal',
-    detail: `Empey index FEV₁(mL)/PEF(L/min) = ${best.empey.toFixed(1)} (> 10 suggests upper-airway obstruction); FEF₅₀/FIF₅₀ = ${(best.FEF50 / best.FIF50).toFixed(2)} (> 1 extrathoracic, < 0.3 intrathoracic).`,
+    detail: `Empey index FEV₁(mL)/PEF(L/min) = ${best.empey.toFixed(1)} (> 10 suggests upper-airway obstruction); FEF₅₀/FIF₅₀ = ${ratio50.toFixed(2)} (> 1 extrathoracic, ≈ 1 fixed, < 0.5 intrathoracic).`,
   });
 
   const parts = [pattern === 'normal' && uao !== 'none' ? 'FEV₁/FVC and FVC within normal limits' : PATTERN_LABELS[pattern]];
@@ -216,5 +240,5 @@ export function interpretSession(session, { refSet = 'gli2012', standard = 'ers2
   if (caution) parts.push('interpret with caution (suboptimal test quality)');
   const summary = parts.join('; ') + '.';
 
-  return { steps, pattern, severity, bdr, uao, quality: { notInterp, caution }, values: c, summary };
+  return { steps, pattern, prism, severity, bdr, uao, quality: { notInterp, caution }, values: c, summary };
 }

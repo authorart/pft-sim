@@ -23,6 +23,7 @@ const TABS = [
 const nav = $('#tabs');
 const app = $('#app');
 const mounted = new Map();
+let activeTabId = null;
 
 nav.innerHTML = TABS.map(
   (t) => `<button class="tab-btn" role="tab" id="tab-${t.id}" aria-controls="panel-${t.id}" data-tab="${t.id}">${t.label}</button>`,
@@ -39,6 +40,11 @@ for (const t of TABS) {
 
 function show(id) {
   const tab = TABS.find((t) => t.id === id) ?? TABS[3];
+  if (activeTabId && activeTabId !== tab.id) {
+    const prev = TABS.find((t) => t.id === activeTabId);
+    if (prev && mounted.has(prev.id)) prev.mod.onHide?.();
+  }
+  activeTabId = tab.id;
   for (const t of TABS) {
     const active = t.id === tab.id;
     $(`#panel-${t.id}`).hidden = !active;

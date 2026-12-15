@@ -43,4 +43,16 @@ export const ARTEFACT_LABELS = {
   cough: 'Cough in first second',
   earlyTermination: 'Early termination',
   submaxInspiration: 'Submaximal inspiration',
+  glotticClosure: 'Glottic closure',
+  glotticClosureEarly: 'Glottic closure (< 1 s)',
+  glotticClosureLate: 'Glottic closure (≥ 1 s)',
+  leak: 'Mouthpiece leak',
+  extraBreath: 'Extra breath during manoeuvre',
+  obstructedMouthpiece: 'Obstructed mouthpiece',
+  submaxEffort: 'Submaximal effort',
 };
+
+/** Safe lookup for an artefact label with fallback to the raw key. */
+export function artefactLabel(key) {
+  return ARTEFACT_LABELS[key] ?? String(key ?? '');
+}

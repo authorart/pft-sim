@@ -15,6 +15,7 @@ const EXPECT = {
   copd: (r) => ['obstruction', 'mixed'].includes(r.pattern) && !r.bdr.positive && ['moderate', 'severe', 'very severe'].includes(r.severity),
   ipf: (r) => r.pattern === 'restriction' && r.uao === 'none',
   chestwall: (r) => r.pattern === 'restriction',
+  obesity: (r) => r.pattern === 'normal' && r.uao === 'none' && !r.bdr.positive,
   fixedUao: (r) => r.uao === 'fixed',
   veo: (r) => r.uao === 'veo',
   vio: (r) => r.uao === 'vio',

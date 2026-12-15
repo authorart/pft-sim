@@ -18,6 +18,9 @@ const state = {
   selectedTrialId: null,
   animate: true,
   speed: 2,
+  fvlAnchor: 'exhaled', // 'exhaled' | 'tlc'
+  nextTrialMode: 'auto', // 'auto' | 'clean' | specific artefact key
+  reportShowAllTrials: true,
   report: {
     institution: 'PFT Simulator — Teaching Use Only',
     department: 'Pulmonary Function Laboratory',
@@ -30,7 +33,7 @@ const state = {
     interpretationEdited: false,
   },
 };
-state.session = createSession(state.subject, state.settings);
+state.session = createSession(state.subject, state.settings, undefined, { refSet: state.refSet });
 
 function emit(event) {
   for (const fn of listeners.get(event) ?? []) fn(state);
@@ -48,9 +51,10 @@ export const store = {
 
   /** Subject or physiology changed → start a fresh Session. */
   resetSession() {
-    state.session = createSession(state.subject, state.settings);
+    state.session = createSession(state.subject, state.settings, undefined, { refSet: state.refSet });
     state.phase = 'pre';
     state.selectedTrialId = null;
+    state.report.interpretation = '';
     state.report.interpretationEdited = false;
     emit('session');
   },
@@ -59,14 +63,21 @@ export const store = {
     this.resetSession();
     emit('subject');
   },
-  setSettings(patch, { fromPreset = false } = {}) {
-    Object.assign(state.settings, patch);
-    if (!fromPreset) state.settings.modified = true;
-    this.resetSession();
+  setSettings(patch, { fromPreset = false, reset = true } = {}) {
+    if (fromPreset) {
+      state.settings = { ...patch, modified: false };
+    } else {
+      Object.assign(state.settings, patch);
+      state.settings.modified = true;
+    }
+    if (reset) this.resetSession();
     emit('settings');
   },
   setOption(key, value) {
     state[key] = value;
+    if (key === 'refSet' && state.session.pre.trials.length === 0 && !state.session.post) {
+      state.session = createSession(state.subject, state.settings, undefined, { refSet: state.refSet });
+    }
     emit('options');
   },
   /** Session content changed (trial added, included/excluded, Post phase). */

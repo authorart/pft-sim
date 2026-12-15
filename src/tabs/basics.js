@@ -1,32 +1,46 @@
 /**
- * Tab 2 — Clinical basics: core parameters, indications, contraindications, preparation.
- * Content follows the ATS/ERS 2019 spirometry standard (Graham et al., AJRCCM 2019;200:e70–e88).
+ * Tab 2 — Clinical basics: core parameters with interactive FVL & V–T curve anatomy,
+ * indications, contraindications, and pre-test preparation.
+ * Content follows ATS/ERS 2019 (Graham et al., AJRCCM 2019;200:e70–e88) and ERS/ATS 2022.
  */
+import { store } from '../state.js';
+import { buildMechanics, simulateManoeuvre, predictedLoop } from '../core/model.js';
+import { settingsFromPreset } from '../core/presets.js';
+import { measure } from '../core/measure.js';
+import { createFvChart, createVtChart, setData, line, curvePoints, predictedDots, COLORS } from '../ui/charts.js';
+import { $, $$, fmt } from '../ui/dom.js';
 
 const PARAMS = [
-  { k: 'FEV₁', name: 'Forced expiratory volume in 1 s', unit: 'L',
-    def: 'Volume exhaled in the first second of a forced expiration from TLC, timed from back-extrapolated time zero.',
-    use: 'Main index of airflow limitation and of severity; tracks disease progression and treatment response.' },
-  { k: 'FVC', name: 'Forced vital capacity', unit: 'L',
-    def: 'Total volume exhaled forcefully and completely after a maximal inspiration.',
-    use: 'Low FVC suggests restriction, but can also reflect gas trapping in obstruction or poor effort.' },
-  { k: 'FEV₁/FVC', name: 'Ratio', unit: '%',
+  { id: 'FEV1', k: 'FEV₁', name: 'Forced expiratory volume in 1 s', unit: 'L',
+    def: 'Volume exhaled in the first second of a forced expiration from TLC, timed from back-extrapolated time zero (t₀).',
+    use: 'Main index of airflow limitation and severity (ERS/ATS 2022 uses FEV₁ z-score); tracks disease progression and bronchodilator response.' },
+  { id: 'FVC', k: 'FVC', name: 'Forced vital capacity', unit: 'L',
+    def: 'Total volume exhaled forcefully and completely after a maximal inspiration to TLC.',
+    use: 'Low FVC suggests restriction, but can also reflect gas trapping in obstruction or poor effort — confirm restriction with TLC.' },
+  { id: 'FEV1FVC', k: 'FEV₁/FVC', name: 'Ratio', unit: '%',
     def: 'Fraction of the vital capacity exhaled in the first second.',
-    use: 'Defines obstruction when below the LLN (5th percentile). Falls with age, so a fixed 0.70 cut-off over-diagnoses the elderly.' },
-  { k: 'FEF₂₅₋₇₅', name: 'Mid-expiratory flow', unit: 'L/s',
-    def: 'Mean flow between 25 % and 75 % of FVC exhaled.',
-    use: 'Sensitive to small-airway changes but highly variable; not used alone to diagnose obstruction.' },
-  { k: 'PEF', name: 'Peak expiratory flow', unit: 'L/s',
-    def: 'Maximal flow achieved, normally within ~0.1 s and the first 15–20 % of FVC.',
-    use: 'Strongly effort-dependent; a blunted or flat peak suggests poor effort, weakness or upper-airway obstruction.' },
+    use: 'Defines airflow obstruction when below the LLN (5th percentile, z < −1.645). Falls with age, so a fixed 0.70 cut-off over-diagnoses the elderly.' },
+  { id: 'FEF2575', k: 'FEF₂₅₋₇₅', name: 'Mid-expiratory flow', unit: 'L/s',
+    def: 'Mean forced expiratory flow between 25 % and 75 % of FVC exhaled (middle half of the descending limb).',
+    use: 'Effort-independent and reflects small-airway patency, but highly variable; not used alone to diagnose obstruction.' },
+  { id: 'PEF', k: 'PEF', name: 'Peak expiratory flow', unit: 'L/s',
+    def: 'Maximal expiratory flow achieved, normally within ~60–120 ms and the first 10–20 % of FVC.',
+    use: 'Strongly effort-dependent; a blunted, delayed, or flat peak suggests submaximal effort, weakness, or upper-airway obstruction.' },
 ];
 
 const EXTRA = [
-  ['FET', 'Forced expiratory time — duration of expiration; ≥ 15 s satisfies the end-of-test criterion.'],
-  ['BEV', 'Back-extrapolated volume — volume exhaled before time zero; must be < 5 % FVC or 100 mL.'],
-  ['FIVC', 'Forced inspiratory vital capacity — if FIVC − FVC exceeds 100 mL / 5 %, the preceding inspiration was not maximal.'],
-  ['PIF', 'Peak inspiratory flow — reduced with a flat inspiratory limb in extrathoracic obstruction.'],
-  ['FEV₆', 'Volume at 6 s — a surrogate for FVC in some screening settings.'],
+  ['FET', 'Forced expiratory time — duration of forced expiration from t₀; EOFE is satisfied by a volume plateau (< 0.025 L over ≥ 1 s), FET ≥ 15 s, or repeatable maximal FVC.'],
+  ['BEV', 'Back-extrapolated volume — volume exhaled before t₀; must be ≤ 5 % of FVC or 0.100 L, whichever is greater.'],
+  ['FIVC', 'Forced inspiratory vital capacity — volume of maximal inspiration immediately following expiration; FIVC − FVC must be ≤ 0.100 L or 5 % of FVC, whichever is greater.'],
+  ['PIF', 'Peak inspiratory flow — reduced with a flattened inspiratory limb in extrathoracic or fixed upper-airway obstruction.'],
+  ['FEV₆', 'Volume exhaled at 6 s — a surrogate for FVC in screening settings (reported only if FET ≥ 6 s or plateau reached).'],
+];
+
+const PATTERNS = [
+  { id: 'normal', label: 'Normal', note: 'Sharp early PEF (~10–15 % FVC), near-linear descending limb, smooth semi-elliptical inspiratory loop, plateau reached within ~5–6 s.' },
+  { id: 'copd', label: 'Obstructive (COPD)', note: 'Reduced FEV₁/FVC, sharp low PEF with profound concave ("scooped") descending limb from dynamic airway collapse, and prolonged emptying (FET > 10 s).' },
+  { id: 'ipf', label: 'Restrictive (IPF)', note: 'Small, tall-and-narrow "witch\'s hat" loop: low FVC, preserved or high FEV₁/FVC, steep linear descent due to increased elastic recoil, rapid emptying.' },
+  { id: 'fixedUao', label: 'Upper airway (Fixed)', note: 'Truncated box-like plateaus on both expiratory and inspiratory limbs because the fixed central stenosis limits flow regardless of effort.' },
 ];
 
 const INDICATIONS = {
@@ -105,26 +119,62 @@ const AVOID = [
 
 const list = (items) => `<ul class="list-disc space-y-1 pl-5 text-sm text-slate-700">${items.map((i) => `<li>${i}</li>`).join('')}</ul>`;
 
+let root;
+let fvChart;
+let vtChart;
+let activeParam = 'FEV1';
+let activePattern = 'normal';
+
 export function mount(el) {
+  root = el;
   el.innerHTML = `
   <div class="mb-5">
     <h2 class="h2">Clinical Basics, Indications &amp; Preparation</h2>
-    <p class="lead">What spirometry measures, when to order it, when to defer it and how to prepare the patient.</p>
+    <p class="lead">What spirometry measures, how each parameter maps onto the curves, when to order or defer testing, and how to prepare the patient.</p>
   </div>
 
-  <h3 class="h3 mb-3">Core parameters</h3>
-  <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+  <h3 class="h3 mb-3">Core parameters <span class="text-xs font-normal text-slate-500">· click a card to highlight it on the curves below</span></h3>
+  <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5" id="bas-param-cards">
     ${PARAMS.map((p) => `
-      <div class="card card-pad">
+      <button type="button" data-param="${p.id}" class="card card-pad text-left transition hover:border-indigo-300">
         <p class="text-xl font-bold text-indigo-700">${p.k}</p>
         <p class="text-xs font-medium text-slate-500">${p.name} · ${p.unit}</p>
         <p class="mt-2 text-sm text-slate-700">${p.def}</p>
         <p class="mt-2 text-xs text-slate-600"><b>Clinical use:</b> ${p.use}</p>
-      </div>`).join('')}
+      </button>`).join('')}
   </div>
+
+  <div class="card card-pad mt-5">
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h3 class="h3">Interactive Curve Anatomy</h3>
+        <p class="text-xs text-slate-500">Compare how landmarks and loop shapes behave across classic patterns (generated live for the current Subject).</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5" id="bas-patterns">
+        ${PATTERNS.map((p) => `<button type="button" class="chip" data-pattern="${p.id}" aria-pressed="${p.id === activePattern}">${p.label}</button>`).join('')}
+      </div>
+    </div>
+    <div class="mb-3 flex flex-wrap items-center gap-1.5" id="bas-param-chips">
+      <span class="mr-1 text-xs font-medium text-slate-500">Highlight:</span>
+      ${[...PARAMS.map((p) => [p.id, p.k]), ['PIF', 'PIF / FIVC']].map(([id, label]) =>
+        `<button type="button" class="chip" data-param="${id}" aria-pressed="${id === activeParam}">${label}</button>`).join('')}
+    </div>
+    <div class="grid grid-cols-1 gap-4 md:grid-cols-5">
+      <div class="md:col-span-2">
+        <p class="mb-1 text-xs font-semibold text-slate-600">Flow–Volume loop <span class="font-normal text-slate-400">(2:1 scale)</span></p>
+        <div class="chart-fv relative h-72"><canvas id="bas-fv" aria-label="Annotated flow-volume loop"></canvas></div>
+      </div>
+      <div class="md:col-span-3">
+        <p class="mb-1 text-xs font-semibold text-slate-600">Volume–Time spirogram</p>
+        <div class="chart-vt relative h-72"><canvas id="bas-vt" aria-label="Annotated volume-time curve"></canvas></div>
+      </div>
+    </div>
+    <div id="bas-curve-note" class="callout-info mt-3 text-xs"></div>
+  </div>
+
   <div class="card card-pad mt-4">
     <p class="card-title mb-2">Also reported</p>
-    <dl class="grid grid-cols-1 gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+    <dl class="grid grid-cols-1 gap-x-6 gap-y-1.5 text-sm sm:grid-cols-2">
       ${EXTRA.map(([k, d]) => `<div><dt class="inline font-semibold text-slate-800">${k}</dt> <dd class="inline text-slate-600">— ${d}</dd></div>`).join('')}
     </dl>
   </div>
@@ -185,4 +235,125 @@ export function mount(el) {
       ])}
     </div>
   </div>`;
+
+  fvChart = createFvChart($('#bas-fv', el));
+  vtChart = createVtChart($('#bas-vt', el));
+
+  el.addEventListener('click', (e) => {
+    const pBtn = e.target.closest('[data-param]');
+    if (pBtn) {
+      activeParam = pBtn.dataset.param;
+      renderAnatomy();
+      return;
+    }
+    const patBtn = e.target.closest('[data-pattern]');
+    if (patBtn) {
+      activePattern = patBtn.dataset.pattern;
+      renderAnatomy();
+    }
+  });
+
+  store.on('subject', renderAnatomy);
+  store.on('options', renderAnatomy);
+  renderAnatomy();
+}
+
+export function onShow() {
+  renderAnatomy();
+}
+
+function renderAnatomy() {
+  if (!root || !fvChart || !vtChart) return;
+  const { subject, refSet } = store.state;
+  const predCurve = predictedLoop(subject, refSet);
+  const predM = measure(predCurve);
+  const predPts = curvePoints(predCurve, predM);
+
+  const mech = buildMechanics(subject, settingsFromPreset(activePattern), { refSet });
+  const curve = simulateManoeuvre(mech, {});
+  const m = measure(curve);
+  const pts = curvePoints(curve, m);
+
+  $$('#bas-patterns .chip', root).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.pattern === activePattern)));
+  $$('#bas-param-chips .chip', root).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.param === activeParam)));
+  $$('#bas-param-cards [data-param]', root).forEach((c) => {
+    const on = c.dataset.param === activeParam;
+    c.classList.toggle('ring-2', on);
+    c.classList.toggle('ring-indigo-500', on);
+    c.classList.toggle('bg-indigo-50/40', on);
+  });
+
+  const fvSets = [];
+  const vtSets = [];
+  if (activePattern !== 'normal') {
+    fvSets.push(line('Normal ref', predPts.fv, COLORS.pred, { width: 1.5, dash: [5, 4], order: 10 }));
+    vtSets.push(line('Normal ref', predPts.vt, COLORS.pred, { width: 1.5, dash: [5, 4], order: 10 }));
+    const fvDots = predictedDots(predCurve, predM, 'fv');
+    const vtDots = predictedDots(predCurve, predM, 'vt');
+    if (fvDots) fvSets.push(fvDots);
+    if (vtDots) vtSets.push(vtDots);
+  }
+  const patObj = PATTERNS.find((p) => p.id === activePattern) ?? PATTERNS[0];
+  fvSets.push(line(patObj.label, pts.fv, COLORS.pre, { width: 2.6, order: 1 }));
+  vtSets.push(line(patObj.label, pts.vt, COLORS.pre, { width: 2.6, order: 1 }));
+
+  // Build targeted highlight annotations for the selected parameter
+  const accent = '#e11d48';
+  const fvAnn = {};
+  const vtAnn = {};
+  let paramReadout = '';
+
+  const vPef = m.vPef ?? curve.vol[curve.flow.indexOf(Math.max(...curve.flow))];
+
+  if (activeParam === 'FEV1') {
+    // Find flow at volume = FEV1
+    const iFev1 = curve.vol.findIndex((v) => v >= m.FEV1);
+    const fAtFev1 = iFev1 >= 0 ? curve.flow[iFev1] : 0;
+    fvAnn.fev1V = { type: 'line', xMin: m.FEV1, xMax: m.FEV1, yMin: 0, yMax: fAtFev1, borderColor: accent, borderWidth: 2, borderDash: [4, 3] };
+    fvAnn.fev1Pt = { type: 'point', xValue: m.FEV1, yValue: fAtFev1, radius: 5, backgroundColor: accent, borderColor: '#fff', borderWidth: 1.5 };
+    fvAnn.fev1Lbl = { type: 'label', xValue: m.FEV1, yValue: fAtFev1, yAdjust: -14, xAdjust: 18, content: `FEV₁ (${fmt(m.FEV1)} L)`, color: accent, font: { size: 11, weight: '700' } };
+
+    vtAnn.t1 = { type: 'line', xMin: 1, xMax: 1, yMin: 0, yMax: m.FEV1, borderColor: accent, borderWidth: 2, borderDash: [4, 3] };
+    vtAnn.pt = { type: 'point', xValue: 1, yValue: m.FEV1, radius: 5, backgroundColor: accent, borderColor: '#fff', borderWidth: 1.5 };
+    vtAnn.lbl = { type: 'label', xValue: 1, yValue: m.FEV1, xAdjust: 42, yAdjust: 10, content: `FEV₁ = ${fmt(m.FEV1)} L at 1.0 s`, color: accent, font: { size: 11, weight: '700' } };
+    paramReadout = `<b>FEV₁ = ${fmt(m.FEV1)} L</b> (Normal ref ${fmt(predM.FEV1)} L): read directly on the Volume–Time curve at t = 1.0 s after t₀, and marks the 1-second volume point on the Flow–Volume loop.`;
+  } else if (activeParam === 'FVC') {
+    fvAnn.fvcPt = { type: 'point', xValue: m.FVC, yValue: 0, radius: 5, backgroundColor: accent, borderColor: '#fff', borderWidth: 1.5 };
+    fvAnn.fvcLbl = { type: 'label', xValue: m.FVC, yValue: 0, yAdjust: -16, xAdjust: -14, content: `FVC (${fmt(m.FVC)} L)`, color: accent, font: { size: 11, weight: '700' } };
+    vtAnn.fvcLine = { type: 'line', yMin: m.FVC, yMax: m.FVC, borderColor: accent, borderWidth: 1.8, borderDash: [4, 3] };
+    vtAnn.fvcLbl = { type: 'label', xValue: Math.max(2.5, m.FET * 0.6), yValue: m.FVC, yAdjust: -12, content: `FVC = ${fmt(m.FVC)} L (FET ${fmt(m.FET, 1)} s)`, color: accent, font: { size: 11, weight: '700' } };
+    paramReadout = `<b>FVC = ${fmt(m.FVC)} L</b> (Normal ref ${fmt(predM.FVC)} L): total width of the Flow–Volume loop along the X-axis and the plateau height on the Volume–Time curve.`;
+  } else if (activeParam === 'FEV1FVC') {
+    vtAnn.t1 = { type: 'line', xMin: 1, xMax: 1, yMin: 0, yMax: m.FEV1, borderColor: accent, borderWidth: 2, borderDash: [4, 3] };
+    vtAnn.pt = { type: 'point', xValue: 1, yValue: m.FEV1, radius: 5, backgroundColor: accent };
+    vtAnn.fvc = { type: 'line', yMin: m.FVC, yMax: m.FVC, borderColor: '#059669', borderWidth: 1.5, borderDash: [4, 3] };
+    vtAnn.lbl = { type: 'label', xValue: Math.max(2.8, m.FET * 0.45), yValue: (m.FEV1 + m.FVC) / 2, content: `FEV₁/FVC = ${fmt(m.FEV1FVC * 100, 1)} %`, color: accent, font: { size: 11, weight: '700' }, backgroundColor: 'rgba(255,255,255,0.85)', padding: 4 };
+    fvAnn.box = { type: 'box', xMin: 0, xMax: m.FEV1, yMin: 0, backgroundColor: 'rgba(225,29,72,0.08)', borderColor: accent, borderWidth: 1, borderDash: [3, 3] };
+    fvAnn.lbl = { type: 'label', xValue: m.FEV1 / 2, yValue: m.PEF * 0.3, content: `${fmt(m.FEV1FVC * 100, 0)}% in 1 s`, color: accent, font: { size: 11, weight: '700' } };
+    paramReadout = `<b>FEV₁/FVC = ${fmt(m.FEV1FVC * 100, 1)} %</b> (Normal ref ${fmt(predM.FEV1FVC * 100, 1)} %): proportion of FVC exhaled in the first second — falls below LLN in airflow obstruction, stays normal/high in restriction.`;
+  } else if (activeParam === 'FEF2575') {
+    const v25 = 0.25 * m.FVC;
+    const v75 = 0.75 * m.FVC;
+    fvAnn.band = { type: 'box', xMin: v25, xMax: v75, yMin: 0, backgroundColor: 'rgba(225,29,72,0.10)', borderColor: accent, borderWidth: 1, borderDash: [3, 3] };
+    fvAnn.pt50 = { type: 'point', xValue: 0.5 * m.FVC, yValue: m.FEF50, radius: 4.5, backgroundColor: accent };
+    fvAnn.lbl = { type: 'label', xValue: 0.5 * m.FVC, yValue: Math.max(1.2, m.FEF50 + 1.4), content: `25–75% FVC · FEF₂₅₋₇₅ ${fmt(m.FEF2575)} L/s`, color: accent, font: { size: 10.5, weight: '700' }, backgroundColor: 'rgba(255,255,255,0.85)', padding: 3 };
+    vtAnn.band = { type: 'box', yMin: v25, yMax: v75, backgroundColor: 'rgba(225,29,72,0.08)', borderColor: accent, borderWidth: 1, borderDash: [3, 3] };
+    vtAnn.lbl = { type: 'label', xValue: Math.max(2.5, m.FET * 0.5), yValue: 0.5 * m.FVC, content: `Mid-volume slope = ${fmt(m.FEF2575)} L/s`, color: accent, font: { size: 11, weight: '700' }, backgroundColor: 'rgba(255,255,255,0.85)', padding: 3 };
+    paramReadout = `<b>FEF₂₅₋₇₅ = ${fmt(m.FEF2575)} L/s</b> (FEF₅₀ = ${fmt(m.FEF50)} L/s): average flow across the effort-independent middle 50 % of FVC; drops sharply when the expiratory limb scoops inward.`;
+  } else if (activeParam === 'PEF') {
+    fvAnn.pt = { type: 'point', xValue: vPef, yValue: m.PEF, radius: 5.5, backgroundColor: accent, borderColor: '#fff', borderWidth: 1.5 };
+    fvAnn.lbl = { type: 'label', xValue: vPef, yValue: m.PEF, xAdjust: 42, yAdjust: 2, content: `PEF = ${fmt(m.PEF, 1)} L/s`, color: accent, font: { size: 11, weight: '700' } };
+    vtAnn.pt = { type: 'point', xValue: m.timeToPef, yValue: vPef, radius: 4.5, backgroundColor: accent };
+    vtAnn.lbl = { type: 'label', xValue: m.timeToPef, yValue: vPef, xAdjust: 58, yAdjust: 4, content: `Steepest slope at ${Math.round(m.timeToPef * 1000)} ms`, color: accent, font: { size: 10.5, weight: '700' } };
+    paramReadout = `<b>PEF = ${fmt(m.PEF, 1)} L/s</b> reached at ${Math.round(m.timeToPef * 1000)} ms (${fmt((vPef / m.FVC) * 100, 0)} % of FVC): highest point on the Flow–Volume loop and steepest slope on Volume–Time.`;
+  } else if (activeParam === 'PIF') {
+    fvAnn.pt = { type: 'point', xValue: 0.5 * m.FVC, yValue: -m.PIF, radius: 5, backgroundColor: accent, borderColor: '#fff', borderWidth: 1.5 };
+    fvAnn.lbl = { type: 'label', xValue: 0.5 * m.FVC, yValue: -m.PIF, yAdjust: 14, content: `PIF = ${fmt(m.PIF, 1)} L/s · FIVC = ${fmt(m.FIVC)} L`, color: accent, font: { size: 10.5, weight: '700' } };
+    paramReadout = `<b>PIF = ${fmt(m.PIF, 1)} L/s · FIVC = ${fmt(m.FIVC)} L</b> (FEF₅₀/FIF₅₀ = ${fmt(m.FEF50 / m.FIF50, 2)}): the negative-flow lower loop reflects forced inspiration back to TLC and exposes extrathoracic or fixed upper-airway obstruction.`;
+  }
+
+  setData(fvChart, fvSets, { kind: 'fv', annotations: fvAnn });
+  setData(vtChart, vtSets, { kind: 'vt', annotations: vtAnn });
+
+  $('#bas-curve-note', root).innerHTML = `${paramReadout}<br/><span class="text-slate-600"><b>${patObj.label} pattern:</b> ${patObj.note}</span>`;
 }
